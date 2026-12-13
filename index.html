@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Qwen Layers</title>
+<style>
+  body{margin:0;padding:12px;background:#474747;color:#eee;font:13px system-ui,sans-serif}
+  label{display:block;margin:10px 0 3px}
+  input,button{box-sizing:border-box;width:100%;padding:7px;font:inherit}
+  button{margin-top:12px;cursor:pointer}
+  #status{margin-top:10px;white-space:pre-wrap;word-break:break-word}
+  small{opacity:.75}
+</style>
+</head>
+<body>
+  <label for="layers">Layers (2 to 10)</label>
+  <input id="layers" type="number" min="2" max="10" value="4">
+  <label for="prompt">Describe the image (optional)</label>
+  <input id="prompt" type="text">
+  <label for="token">Hugging Face token (free account, recommended)</label>
+  <input id="token" type="password" placeholder="hf_...">
+  <button id="go">Split into layers</button>
+  <div id="status"></div>
+  <p><small>Your visible canvas is uploaded to the Qwen Space on Hugging Face. The token stays in this panel and is not saved.</small></p>
+
+<script type="module">
+const SPACE = "Qwen/Qwen-Image-Layered";
+const $ = id => document.getElementById(id);
+const say = t => { $("status").textContent = t; };
+
+// Send one script to Photopea; collect whatever it returns before "done".
+let pending = null;
+window.addEventListener("message", e => {
+  if (e.source !== window.parent || !pending) return;
+  if (e.data === "done") {
+    const p = pending; pending = null;
+    clearTimeout(p.timer);
+    p.resolve(p.got);
+  } else pending.got.push(e.data);
+});
+function pea(script) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { pending = null; reject(new Error("Photopea did not reply. Open this page as a Photopea plugin.")); }, 60000);
+    pending = { resolve, got: [], timer };
+    window.parent.postMessage(script, "*");
+  });
+}
+
+const count = async () => Number((await pea("app.echoToOE(String(app.activeDocument.layers.length));"))[0]);
+
+// The model works at about 640px, so scale each layer back to the canvas size.
+async function fit(url, w, h) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error("Could not download a layer (" + res.status + ")");
+  const bmp = await createImageBitmap(await res.blob());
+  const c = document.createElement("canvas");
+  c.width = w; c.height = h;
+  const ctx = c.getContext("2d");
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(bmp, 0, 0, w, h);
+  return c.toDataURL("image/png");
+}
+
+$("go").onclick = async () => {
+  $("go").disabled = true;
+  try {
+    say("Reading your canvas...");
+    const got = await pea('app.activeDocument.saveToOE("png");');
+    const png = got.find(d => d instanceof ArrayBuffer);
+    if (!png) throw new Error("Open an image in Photopea first.");
+    const blob = new Blob([png], { type: "image/png" });
+    const { width, height } = await createImageBitmap(blob);
+
+    say("Connecting to Hugging Face...");
+    const { Client, handle_file } = await import("https://cdn.jsdelivr.net/npm/@gradio/client/dist/index.min.js");
+    const token = $("token").value.trim();
+    const app = await Client.connect(SPACE, token ? { token, hf_token: token } : {});
+
+    // Find the endpoint that takes all ten inputs of the Space's infer() function.
+    const api = await app.view_api();
+    const found = Object.entries(api.named_endpoints).find(([, v]) => v.parameters.length === 10);
+    if (!found) throw new Error("The Space's API has changed. The plugin needs an update.");
+
+    const layers = Math.min(10, Math.max(2, parseInt($("layers").value, 10) || 4));
+    say("Splitting... this can take a few minutes, including queue time.");
+    // image, seed, randomize, prompt, negative, cfg, steps, layers, cfg_norm, english
+    const result = await app.predict(found[0], [
+      handle_file(blob), 0, true, $("prompt").value, " ", 4.0, 50, layers, true, true
+    ]);
+    const gallery = result.data[0];
+    if (!gallery || !gallery.length) throw new Error("The Space returned no layers.");
+
+    // Bottom layer first, so the stacking order is kept.
+    for (let i = 0; i < gallery.length; i++) {
+      say("Adding layer " + (i + 1) + " of " + gallery.length + "...");
+      const item = gallery[i];
+      const data = await fit((item.image || item).url, width, height);
+      const before = await count();
+      await pea("app.open(" + JSON.stringify(data) + ", null, true);");
+      // Wait until the layer has actually landed before naming it.
+      for (let t = 0; await count() <= before; t++) {
+        if (t > 60) throw new Error("Photopea did not add layer " + (i + 1) + ".");
+        await new Promise(r => setTimeout(r, 500));
+      }
+      await pea('app.activeDocument.activeLayer.name = "Qwen layer ' + (i + 1) + '";');
+    }
+    say("Done. Hide your original layer to see the split layers on their own.");
+  } catch (err) {
+    say("Failed: " + (err && (err.message || err.title) || JSON.stringify(err)));
+  } finally {
+    $("go").disabled = false;
+  }
+};
+</script>
+</body>
+</html>
